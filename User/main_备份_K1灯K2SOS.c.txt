@@ -1,0 +1,425 @@
+/**
+  ******************************************************************************
+  * @file    main.c
+  * @brief   野火 F103 指南者：中断按键 —— K1 点灯，K2 拉响
+  *
+  *  功能（两路各管各的，互不影响）：
+  *    K1（PA0 / EXTI0）   ：按一下 → 七彩灯亮（红→黄→绿→青→蓝→紫→白循环渐变）
+  *                          再按一下 → 灯灭
+  *    K2（PC13 / EXTI13） ：按一下 → 蜂鸣器按 SOS 节律响（滴 停 滴 停 滴 · 嗒 停 嗒 停 嗒 · 滴 停 滴）
+  *                          再按一下 → 静音
+  *    两个键可以同时开：灯亮着也能拉响，拉响时也能点灯，互不打断。
+  *
+  *  硬件连接（依据野火指南者原理图 2020-05-06）：
+  *    蜂鸣器 BEEP -> PA8   高电平鸣叫（三极管驱动，有源蜂鸣器）
+  *    RGB  R      -> PB5   TIM3_CH2（需 TIM3 部分重映射）
+  *    RGB  G      -> PB0   TIM3_CH3
+  *    RGB  B      -> PB1   TIM3_CH4
+  *    三个 LED 阳极经限流电阻接 3V3，属“低电平点亮”，占空比要取反。
+  *    KEY1        -> PA0   外部 4.7K 上拉，按下为低电平（下降沿触发中断）
+  *    KEY2        -> PC13  外部 4.7K 上拉，按下为低电平（下降沿触发中断）
+  *
+  *  中断方案：
+  *    1) SysTick 每 1ms 进一次中断，只做 g_ms++，作为全系统时基；
+  *    2) 按键走 EXTI 下降沿中断，中断内做 20ms 时间窗消抖，只置事件标志；
+  *    3) 主循环取标志执行动作，七彩渐变和 SOS 节拍全按 g_ms 走，不死等。
+  *
+  *  PWM：ARR = 255（周期 256 档），CCR 上限 256，写 256 即输出恒高、灯彻底熄灭。
+  ******************************************************************************
+  */
+
+#include "stm32f10x.h"
+
+/* ============================== 引脚定义 ============================== */
+#define BEEP_PORT       GPIOA
+#define BEEP_PIN        GPIO_Pin_8
+#define BEEP_ON()       GPIO_SetBits(BEEP_PORT, BEEP_PIN)      /* 高电平：响 */
+#define BEEP_OFF()      GPIO_ResetBits(BEEP_PORT, BEEP_PIN)    /* 低电平：停 */
+
+#define RGB_PORT        GPIOB
+#define RGB_R_PIN       GPIO_Pin_5      /* TIM3_CH2 */
+#define RGB_G_PIN       GPIO_Pin_0      /* TIM3_CH3 */
+#define RGB_B_PIN       GPIO_Pin_1      /* TIM3_CH4 */
+
+#define KEY1_PORT       GPIOA
+#define KEY1_PIN        GPIO_Pin_0
+#define KEY1_EXTI_LINE  EXTI_Line0
+
+#define KEY2_PORT       GPIOC
+#define KEY2_PIN        GPIO_Pin_13
+#define KEY2_EXTI_LINE  EXTI_Line13
+
+/* ============================== 参数定义 ============================== */
+#define PWM_MAX         256u            /* CCR 取值 0~256，256 表示全灭 */
+#define COLOR_STEPS     24u             /* 两种颜色之间的过渡步数 */
+#define STEP_MS         20u             /* 七色渐变每一步时长(ms) */
+#define BEEP_MS         40u             /* 换色提示音时长(ms) */
+#define KEY_FILTER_MS   20u             /* 按键消抖时间窗(ms) */
+#define SOS_UNIT_MS     150u            /* 摩尔斯电码基本单位(ms) */
+
+/* ============================== 全局变量 ============================== */
+/* 系统毫秒时基：由 SysTick 中断累加，1ms 一次 */
+static volatile uint32_t g_ms = 0u;
+
+/* 按键中断产生的事件标志，主循环取走后清零 */
+static volatile uint8_t  g_key1_evt = 0u;
+static volatile uint8_t  g_key2_evt = 0u;
+
+/* 上一次被采纳的按下时刻，用于中断内消抖 */
+static volatile uint32_t g_key1_last = 0u;
+static volatile uint32_t g_key2_last = 0u;
+
+/* 两路输出的开关状态，彼此独立 */
+static uint8_t g_led_on   = 0u;         /* 1 = 七彩灯亮 */
+static uint8_t g_alarm_on = 0u;         /* 1 = 蜂鸣器响 */
+
+/* --------------------------- 系统时基 --------------------------- */
+static void systick_init(void)
+{
+    SysTick->LOAD = SystemCoreClock / 1000u - 1u;   /* 1ms 一次 */
+    SysTick->VAL  = 0u;
+    SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk
+                  | SysTick_CTRL_TICKINT_Msk        /* 开中断 */
+                  | SysTick_CTRL_ENABLE_Msk;
+}
+
+/* SysTick 中断：只做计数，越短越好 */
+void SysTick_Handler(void)
+{
+    g_ms++;
+}
+
+/* 读取系统毫秒数（32 位对齐读在 Cortex-M3 上是一条指令，不会读到半截值） */
+static uint32_t millis(void)
+{
+    return g_ms;
+}
+
+/* ---------------------- 按键中断（EXTI） ---------------------- */
+static void key_exti_init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    NVIC_InitTypeDef NVIC_InitStructure;
+
+    /* 开 GPIOA / GPIOC / AFIO 时钟（外部中断的引脚映射在 AFIO 里） */
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA
+                         | RCC_APB2Periph_GPIOC
+                         | RCC_APB2Periph_AFIO, ENABLE);
+
+    /* 两个按键都配成上拉输入（板上另有 4.7K 外部上拉，双保险） */
+    GPIO_InitStructure.GPIO_Pin  = KEY1_PIN;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IPU;
+    GPIO_Init(KEY1_PORT, &GPIO_InitStructure);
+
+    GPIO_InitStructure.GPIO_Pin  = KEY2_PIN;
+    GPIO_Init(KEY2_PORT, &GPIO_InitStructure);
+
+    /* 把中断线映射到引脚（等价于库函数 GPIO_EXTILineConfig）：
+     *   EXTI0  -> PA0   （EXTICR[0] bit3:0  = 0000 表示 PORTA）
+     *   EXTI13 -> PC13  （EXTICR[3] bit15:12 = 0010 表示 PORTC） */
+    AFIO->EXTICR[0] = (AFIO->EXTICR[0] & ~(0x0Fu << 0))  | (0x0u << 0);
+    AFIO->EXTICR[3] = (AFIO->EXTICR[3] & ~(0x0Fu << 12)) | (0x2u << 12);
+
+    /* 下降沿触发 + 开放对应中断线（等价于库函数 EXTI_Init） */
+    EXTI->IMR  |= KEY1_EXTI_LINE | KEY2_EXTI_LINE;      /* 允许中断             */
+    EXTI->FTSR |= KEY1_EXTI_LINE | KEY2_EXTI_LINE;      /* 下降沿触发（按下瞬间） */
+    EXTI->RTSR &= ~(KEY1_EXTI_LINE | KEY2_EXTI_LINE);   /* 不用上升沿           */
+    EXTI->PR    = KEY1_EXTI_LINE | KEY2_EXTI_LINE;      /* 写 1 清掉上电残留标志 */
+
+    /* NVIC 使能两条中断线并给优先级（数值越大优先级越低） */
+    NVIC_InitStructure.NVIC_IRQChannel                   = EXTI0_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 2;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 1;
+    NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel                   = EXTI15_10_IRQn;
+    NVIC_Init(&NVIC_InitStructure);
+
+    /* 上电时把“上次按下时刻”往前拨一个消抖窗口，保证第一次按下也能被采纳 */
+    g_key1_last = 0u - KEY_FILTER_MS;
+    g_key2_last = 0u - KEY_FILTER_MS;
+}
+
+/* KEY1 / PA0 中断服务函数 */
+void EXTI0_IRQHandler(void)
+{
+    if ((EXTI->PR & KEY1_EXTI_LINE) != 0u)
+    {
+        EXTI->PR = KEY1_EXTI_LINE;                  /* 写 1 清除挂起标志 */
+
+        /* 时间窗消抖：距上次采纳不足 20ms 就当抖动丢掉 */
+        if ((uint32_t)(g_ms - g_key1_last) >= KEY_FILTER_MS)
+        {
+            g_key1_last = g_ms;
+            g_key1_evt  = 1u;                       /* 只置标志，动作交主循环 */
+        }
+    }
+}
+
+/* KEY2 / PC13 中断服务函数（EXTI10~EXTI15 共用这一个入口） */
+void EXTI15_10_IRQHandler(void)
+{
+    if ((EXTI->PR & KEY2_EXTI_LINE) != 0u)
+    {
+        EXTI->PR = KEY2_EXTI_LINE;
+
+        if ((uint32_t)(g_ms - g_key2_last) >= KEY_FILTER_MS)
+        {
+            g_key2_last = g_ms;
+            g_key2_evt  = 1u;
+        }
+    }
+}
+
+/* --------------------------- 蜂鸣器 --------------------------- */
+static uint32_t g_beep_off_ms = 0u;     /* 七彩换色时的短鸣用：该停的时刻 */
+
+static void beep_init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOA, ENABLE);
+
+    GPIO_InitStructure.GPIO_Pin   = BEEP_PIN;
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_Out_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(BEEP_PORT, &GPIO_InitStructure);
+
+    BEEP_OFF();
+}
+
+static void beep_stop(void)
+{
+    BEEP_OFF();
+    g_beep_off_ms = 0u;
+}
+
+/* 短鸣一声（只给七彩换色用，报警时不调用） */
+static void beep_once(uint32_t now, uint16_t ms)
+{
+    BEEP_ON();
+    g_beep_off_ms = now + ms;
+}
+
+static void beep_task(uint32_t now)
+{
+    if ((g_beep_off_ms != 0u) && ((int32_t)(now - g_beep_off_ms) >= 0))
+    {
+        beep_stop();
+    }
+}
+
+/* --------------------------- RGB 灯 PWM --------------------------- */
+static void led_pwm_init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOB | RCC_APB2Periph_AFIO, ENABLE);
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
+
+    GPIO_InitStructure.GPIO_Pin   = RGB_R_PIN | RGB_G_PIN | RGB_B_PIN;
+    GPIO_InitStructure.GPIO_Mode  = GPIO_Mode_AF_PP;
+    GPIO_InitStructure.GPIO_Speed = GPIO_Speed_50MHz;
+    GPIO_Init(RGB_PORT, &GPIO_InitStructure);
+
+    /* TIM3_CH2 默认在 PA7，板子上接 PB5，开部分重映射 */
+    GPIO_PinRemapConfig(GPIO_PartialRemap_TIM3, ENABLE);
+
+    /* 72MHz/72 = 1MHz 计数，1MHz/256 ≈ 3.9kHz PWM */
+    TIM3->PSC = 72 - 1;
+    TIM3->ARR = 255;                        /* 计 0~255 共 256 档，与 CCR 上限 256 对应 */
+
+    /* CH2/CH3/CH4 设为 PWM 模式 1 + 预装载 */
+    TIM3->CCMR1 = (6u << 12) | (1u << 11);              /* OC2M=110, OC2PE=1 */
+    TIM3->CCMR2 = (6u << 4)  | (1u << 3)                /* OC3M=110, OC3PE=1 */
+                | (6u << 12) | (1u << 11);              /* OC4M=110, OC4PE=1 */
+
+    TIM3->CCER  = TIM_CCER_CC2E | TIM_CCER_CC3E | TIM_CCER_CC4E;
+    TIM3->CR1   = TIM_CR1_ARPE;
+    TIM3->EGR   = TIM_EGR_UG;
+    TIM3->CR1  |= TIM_CR1_CEN;
+
+    /* 上电全灭：CCR = 256 大于 ARR，输出恒高，共阳灯彻底熄灭 */
+    TIM3->CCR2 = 256;
+    TIM3->CCR3 = 256;
+    TIM3->CCR4 = 256;
+}
+
+/* r/g/b 取 0~255 表示三路亮度（0 = 灭，255 = 最亮） */
+static void set_rgb(uint8_t r, uint8_t g, uint8_t b)
+{
+    TIM3->CCR2 = (uint16_t)(PWM_MAX - r);
+    TIM3->CCR3 = (uint16_t)(PWM_MAX - g);
+    TIM3->CCR4 = (uint16_t)(PWM_MAX - b);
+}
+
+/* ------------------------- 七色渐变（K1 管） ------------------------- */
+/* 红 黄 绿 青 蓝 紫 白 红（最后一个是回到起点，用于首尾相接） */
+static const uint8_t KeyColor[8][3] =
+{
+    {255u,   0u,   0u},     /* 红 */
+    {255u, 255u,   0u},     /* 黄 */
+    {  0u, 255u,   0u},     /* 绿 */
+    {  0u, 255u, 255u},     /* 青 */
+    {  0u,   0u, 255u},     /* 蓝 */
+    {255u,   0u, 255u},     /* 紫 */
+    {255u, 255u, 255u},     /* 白 */
+    {255u,   0u,   0u}      /* 回到红 */
+};
+
+static uint8_t  g_seg;
+static uint8_t  g_step;
+static uint32_t g_rainbow_next;
+
+static void rainbow_restart(uint32_t now)
+{
+    g_seg          = 0u;
+    g_step         = 0u;
+    g_rainbow_next = now;
+    set_rgb(255u, 0u, 0u);      /* 立刻先亮成红色，按下去马上有反应 */
+}
+
+static void rainbow_run(uint32_t now)
+{
+    uint16_t k1, k2;
+    uint8_t  r, g, b;
+
+    if ((int32_t)(now - g_rainbow_next) < 0)
+    {
+        return;
+    }
+    g_rainbow_next += STEP_MS;
+
+    k1 = (uint16_t)(COLOR_STEPS - 1u - g_step);
+    k2 = (uint16_t)g_step;
+
+    r = (uint8_t)((KeyColor[g_seg][0] * k1 + KeyColor[g_seg + 1][0] * k2) / (COLOR_STEPS - 1u));
+    g = (uint8_t)((KeyColor[g_seg][1] * k1 + KeyColor[g_seg + 1][1] * k2) / (COLOR_STEPS - 1u));
+    b = (uint8_t)((KeyColor[g_seg][2] * k1 + KeyColor[g_seg + 1][2] * k2) / (COLOR_STEPS - 1u));
+
+    set_rgb(r, g, b);
+
+    if (++g_step >= COLOR_STEPS)
+    {
+        g_step = 0u;
+        if (++g_seg >= 7u)
+        {
+            g_seg = 0u;
+        }
+        /* 换色提示音只在没拉响报警时出现，免得和 SOS 抢蜂鸣器 */
+        if (!g_alarm_on)
+        {
+            beep_once(now, BEEP_MS);
+        }
+    }
+}
+
+/* --------------------------- SOS 报警（K2 管） --------------------------- */
+/* S: 滴 停 滴 停 滴 停(3)   O: 嗒 停 嗒 停 嗒 停(3)   S: 滴 停 滴 停 滴 停(7) */
+static const uint8_t SOS_ON[9]  = {1u, 1u, 1u, 3u, 3u, 3u, 1u, 1u, 1u};
+static const uint8_t SOS_OFF[9] = {1u, 1u, 3u, 1u, 1u, 3u, 1u, 1u, 7u};
+
+static uint8_t  g_sos_idx;
+static uint8_t  g_sos_on;
+static uint32_t g_sos_next;
+
+static void sos_restart(uint32_t now)
+{
+    g_beep_off_ms = 0u;         /* 交还控制权，避免被七彩的短鸣逻辑打断 */
+
+    g_sos_idx  = 0u;
+    g_sos_on   = 1u;
+    g_sos_next = now + (uint32_t)SOS_ON[0] * SOS_UNIT_MS;
+
+    BEEP_ON();                  /* 第一声立刻响，按下去马上有反应 */
+}
+
+static void sos_run(uint32_t now)
+{
+    if ((int32_t)(now - g_sos_next) < 0)
+    {
+        return;
+    }
+
+    if (g_sos_on)
+    {
+        /* 由“响”切到“停” */
+        BEEP_OFF();
+        g_sos_next += (uint32_t)SOS_OFF[g_sos_idx] * SOS_UNIT_MS;
+        g_sos_on    = 0u;
+    }
+    else
+    {
+        /* 由“停”切到下一声“响” */
+        if (++g_sos_idx >= 9u)
+        {
+            g_sos_idx = 0u;
+        }
+        BEEP_ON();
+        g_sos_next += (uint32_t)SOS_ON[g_sos_idx] * SOS_UNIT_MS;
+        g_sos_on    = 1u;
+    }
+}
+
+int main(void)
+{
+    uint32_t now;
+
+    beep_init();
+    led_pwm_init();
+    key_exti_init();        /* 先配好中断，再开 SysTick 时基 */
+    systick_init();
+
+    BEEP_OFF();             /* 上电：静音 */
+    set_rgb(0u, 0u, 0u);    /* 上电：灯灭 */
+
+    while (1)
+    {
+        now = millis();
+
+        /* K1：灯亮 / 灯灭 */
+        if (g_key1_evt)
+        {
+            g_key1_evt = 0u;
+            g_led_on   = (uint8_t)!g_led_on;
+
+            if (g_led_on)
+            {
+                rainbow_restart(now);
+            }
+            else
+            {
+                set_rgb(0u, 0u, 0u);
+            }
+        }
+
+        /* K2：响 / 静音 */
+        if (g_key2_evt)
+        {
+            g_key2_evt = 0u;
+            g_alarm_on = (uint8_t)!g_alarm_on;
+
+            if (g_alarm_on)
+            {
+                sos_restart(now);
+            }
+            else
+            {
+                beep_stop();
+            }
+        }
+
+        if (g_led_on)
+        {
+            rainbow_run(now);
+        }
+
+        if (g_alarm_on)
+        {
+            sos_run(now);
+        }
+
+        beep_task(now);
+    }
+}
