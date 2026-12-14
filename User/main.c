@@ -23,10 +23,12 @@
   *      松开（电平再翻转） -> 读到释放电平   -> 忽略
   *    这样换板子、改上拉/下拉都不必改代码。
   *
-  *  程序结构：
-  *    1) SysTick 每 1ms 中断一次，只做 g_ms++，作为系统时基
-  *    2) 按键 EXTI 双边沿中断，中断里读电平 + 20ms 时间窗去抖，只置事件标志
-  *    3) while(1) 轮询标志：开/关 SOS、开/关七彩灯，两者互不阻塞
+  *  【全部由中断驱动，主循环空转】
+  *    1) EXTI 按键中断（抢占优先级 0，最高）：
+  *       按键按下的瞬间，直接在中断里翻转开关、启动或停止 SOS / 七彩灯
+  *    2) SysTick 中断（优先级 15，最低，1ms 一次）：
+  *       累加时基，并在这里推进 SOS 的节拍和七彩灯的渐变
+  *    3) main 的 while(1) 是空的，所有工作都在中断里完成
   *
   *  PWM：TIM3 部分重映射；72MHz/72 = 1MHz，ARR=255，PWM 约 3.9kHz
   ******************************************************************************
@@ -63,9 +65,6 @@
 /* ============================== 全局变量 ============================== */
 static volatile uint32_t g_ms = 0u;     /* 系统时基，1ms 加一 */
 
-static volatile uint8_t  g_key1_evt = 0u;   /* K1 按下事件 */
-static volatile uint8_t  g_key2_evt = 0u;   /* K2 按下事件 */
-
 static volatile uint32_t g_key1_last = 0u;
 static volatile uint32_t g_key2_last = 0u;
 
@@ -76,20 +75,36 @@ static volatile uint8_t  g_key2_idle = 0u;
 static uint8_t g_buzzer_on = 0u;        /* 1 = 正在循环播放 SOS */
 static uint8_t g_led_on    = 0u;        /* 1 = 七彩灯正在亮 */
 
+/* 这些函数定义在文件后面，中断里要调用，先声明一下 */
+static void sos_restart(uint32_t now);
+static void sos_run(uint32_t now);
+static void rainbow_restart(uint32_t now);
+static void rainbow_run(uint32_t now);
+static void set_rgb(uint8_t r, uint8_t g, uint8_t b);
+
 /* --------------------------- 系统时基 --------------------------- */
 static void systick_init(void)
 {
     SysTick->LOAD = SystemCoreClock / 1000u - 1u;   /* 1ms 一次 */
     SysTick->VAL  = 0u;
+    /* SysTick 优先级设成最低（15），保证按键中断随时能打断它 */
+    NVIC_SetPriority(SysTick_IRQn, 15);
+
     SysTick->CTRL = SysTick_CTRL_CLKSOURCE_Msk
                   | SysTick_CTRL_TICKINT_Msk        /* 开中断 */
                   | SysTick_CTRL_ENABLE_Msk;
 }
 
-/* SysTick 中断：只累加时基，越短越好 */
+/* SysTick 中断：1ms 一次，累加时基，同时推进 SOS 和七彩灯 */
 void SysTick_Handler(void)
 {
+    uint32_t now;
+
     g_ms++;
+    now = g_ms;
+
+    sos_run(now);           /* 到点就切换 SOS 的“响 / 停” */
+    rainbow_run(now);       /* 到点就换一个渐变色 */
 }
 
 /* 读系统毫秒数；32 位无符号数在 Cortex-M3 上是单条指令读取，无需关中断 */
@@ -142,8 +157,8 @@ static void key_exti_init(void)
 
     /* NVIC 使能两条中断线（数值越大优先级越低） */
     NVIC_InitStructure.NVIC_IRQChannel                   = EXTI0_IRQn;
-    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 2;
-    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 1;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 0;   /* 最高抢占优先级 */
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority        = 0;
     NVIC_InitStructure.NVIC_IRQChannelCmd                = ENABLE;
     NVIC_Init(&NVIC_InitStructure);
 
@@ -163,7 +178,7 @@ static void key_exti_init(void)
     g_key2_last = 0u - KEY_FILTER_MS;
 }
 
-/* KEY1 / PA0 中断服务函数 */
+/* KEY1 / PA0 中断服务函数：按下就在中断里开关 SOS */
 void EXTI0_IRQHandler(void)
 {
     uint8_t lv;
@@ -178,7 +193,17 @@ void EXTI0_IRQHandler(void)
             && ((uint32_t)(g_ms - g_key1_last) >= KEY_FILTER_MS))
         {
             g_key1_last = g_ms;
-            g_key1_evt  = 1u;                       /* 只置标志，处理交给主循环 */
+
+            /* 直接在这里翻转开关，不再转手给主循环 */
+            g_buzzer_on = (uint8_t)!g_buzzer_on;
+            if (g_buzzer_on)
+            {
+                sos_restart(g_ms);      /* 立刻响第一个短音 */
+            }
+            else
+            {
+                BEEP_OFF();             /* 立刻静音 */
+            }
         }
     }
 }
@@ -197,7 +222,16 @@ void EXTI15_10_IRQHandler(void)
             && ((uint32_t)(g_ms - g_key2_last) >= KEY_FILTER_MS))
         {
             g_key2_last = g_ms;
-            g_key2_evt  = 1u;
+
+            g_led_on = (uint8_t)!g_led_on;
+            if (g_led_on)
+            {
+                rainbow_restart(g_ms);
+            }
+            else
+            {
+                set_rgb(0u, 0u, 0u);    /* 立刻全灭 */
+            }
         }
     }
 }
@@ -247,6 +281,11 @@ static void sos_restart(uint32_t now)
 /* 每 1ms 被主循环调用一次，到点了就切换“响 / 停” */
 static void sos_run(uint32_t now)
 {
+    if (!g_buzzer_on)               /* 已经被关掉了，直接退出，避免“关了又响” */
+    {
+        return;
+    }
+
     if ((int32_t)(now - g_sos_next) < 0)
     {
         return;
@@ -266,9 +305,12 @@ static void sos_run(uint32_t now)
         {
             g_sos_idx = 0u;         /* 一组打完，从头再来 */
         }
-        BEEP_ON();
         g_sos_next += (uint32_t)SOS_ON[g_sos_idx] * SOS_UNIT_MS;
         g_sos_phase = 1u;
+        if (g_buzzer_on)
+        {
+            BEEP_ON();
+        }
     }
 }
 
@@ -371,6 +413,11 @@ static void rainbow_run(uint32_t now)
     uint16_t k1, k2;
     uint8_t  r, g, b;
 
+    if (!g_led_on)                  /* 已经关灯了，不必再算颜色 */
+    {
+        return;
+    }
+
     if ((int32_t)(now - g_rainbow_next) < 0)
     {
         return;
@@ -385,7 +432,10 @@ static void rainbow_run(uint32_t now)
     g = (uint8_t)((KeyColor[g_seg][1] * k1 + KeyColor[g_seg + 1][1] * k2) / (COLOR_STEPS - 1u));
     b = (uint8_t)((KeyColor[g_seg][2] * k1 + KeyColor[g_seg + 1][2] * k2) / (COLOR_STEPS - 1u));
 
-    set_rgb(r, g, b);
+    if (g_led_on)
+    {
+        set_rgb(r, g, b);
+    }
 
     if (++g_step >= COLOR_STEPS)
     {
@@ -399,8 +449,6 @@ static void rainbow_run(uint32_t now)
 
 int main(void)
 {
-    uint32_t now;
-
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
 
     beep_init();
@@ -413,51 +461,11 @@ int main(void)
 
     led_selftest();         /* 上电自检：红绿蓝各闪一下 */
 
+    /* 到这里所有工作都已经交给中断：
+     *   K1/K2 按下 -> EXTI 中断   -> 开关 SOS、开关七彩灯
+     *   每 1ms     -> SysTick 中断 -> 推进 SOS 节拍、推进渐变
+     * 主循环保持空转，不参与任何控制。 */
     while (1)
     {
-        now = millis();
-
-        /* K1：SOS 报警声 / 停 */
-        if (g_key1_evt)
-        {
-            g_key1_evt  = 0u;
-            g_buzzer_on = (uint8_t)!g_buzzer_on;
-
-            if (g_buzzer_on)
-            {
-                sos_restart(now);       /* 立刻响第一个短音 */
-            }
-            else
-            {
-                BEEP_OFF();             /* 停：立刻静音 */
-            }
-        }
-
-        /* K2：七彩灯亮 / 灭 */
-        if (g_key2_evt)
-        {
-            g_key2_evt = 0u;
-            g_led_on   = (uint8_t)!g_led_on;
-
-            if (g_led_on)
-            {
-                rainbow_restart(now);
-            }
-            else
-            {
-                set_rgb(0u, 0u, 0u);
-            }
-        }
-
-        /* 两路都用同一个 now 判断时间，互不阻塞 */
-        if (g_buzzer_on)
-        {
-            sos_run(now);
-        }
-
-        if (g_led_on)
-        {
-            rainbow_run(now);
-        }
     }
 }
