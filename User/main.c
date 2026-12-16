@@ -37,6 +37,7 @@
   */
 
 #include "stm32f10x.h"
+#include "dht11.h"
 
 /* ============================== 参数配置 ============================== */
 #define USART_BAUD        115200u       /* 串口波特率 */
@@ -48,6 +49,9 @@
 #define SOS_UNIT_MS       150u          /* 摩尔斯基本单位(ms)：点=1，划=3 */
 
 #define RX_BUF_SIZE       64u           /* 接收环形缓冲区大小 */
+
+#define DHT11_PERIOD_MS   2000u         /* DHT11 auto read period (ms), datasheet needs >=1s */
+#define ALIVE_PERIOD_MS   1000u         /* heartbeat period, proves the MCU is running */
 
 /* ============================== 引脚定义 ============================== */
 #define BEEP_PORT       GPIOA
@@ -74,6 +78,9 @@ static uint8_t  g_seg  = 0u;                            /* 当前渐变的颜色段 0~6 
 static uint8_t  g_step = 0u;                            /* 段内第几步 0~23 */
 static uint32_t g_led_due  = 0u;                        /* 下一次换色时刻 */
 
+static uint32_t g_alive_due = 0u;                       /* heartbeat time */
+static uint32_t g_dht_due  = 0u;                        /* next auto-read time of DHT11 */
+
 static uint8_t  g_sos_idx   = 0u;                       /* 第几位 0~8 */
 static uint8_t  g_sos_phase = 0u;                       /* 1 = 响，0 = 停 */
 static uint32_t g_sos_due   = 0u;                       /* 下一次翻转时刻 */
@@ -82,6 +89,10 @@ static uint32_t g_sos_due   = 0u;                       /* 下一次翻转时刻 */
 static void usart1_send_char(char c);
 static void usart1_send_string(const char *str);
 static void usart1_send_u32(uint32_t v);
+
+/* LED and SOS tasks are driven from SysTick so a blocking DHT11 read keeps them running */
+static void led_task(uint32_t now);
+static void beep_task(uint32_t now);
 
 /* ======================= 一、SysTick 精准时基 ======================= */
 static void systick_init(void)
@@ -100,6 +111,11 @@ static void systick_init(void)
 void SysTick_Handler(void)
 {
     g_ms++;
+
+    /* LED rainbow and SOS beat are driven by the same 1ms time base,
+     * so they keep working even while the main loop is blocked in DHT11_Read() */
+    led_task(g_ms);
+    beep_task(g_ms);
 }
 
 /* 读系统毫秒时钟（32 位无符号，约 49.7 天回绕，比较时用差值即可） */
@@ -440,6 +456,87 @@ static void led_selftest(void)
     set_rgb(0u, 0u, 0u);
 }
 
+/* ======================= 5. DHT11 report ======================= */
+/* Read DHT11 once and print the result on USART1; return 1 on success */
+static uint8_t dht11_report(void)
+{
+    DHT11_Data d;
+    uint8_t    rc = DHT11_ERR_NO_RESP;
+    uint8_t    try_n;
+
+    /* DHT11 is slow and touchy: try up to 3 times before reporting a failure */
+    for (try_n = 0u; try_n < 3u; try_n++)
+    {
+        rc = DHT11_Read(&d);
+        if (rc == DHT11_OK)
+        {
+            break;
+        }
+        delay_ms(130u);     /* datasheet: >=100ms between two reads */
+    }
+
+    if (rc == DHT11_OK)
+    {
+        usart1_send_string("[DHT11] T = ");
+        usart1_send_u32(d.temp_int);
+        usart1_send_string(" C    H = ");
+        usart1_send_u32(d.humi_int);
+        usart1_send_string(" %RH\r\n");
+        return 1u;
+    }
+
+    usart1_send_string("[DHT11] read failed, code=");
+    usart1_send_u32(rc);
+    usart1_send_string("  (1=no resp, 2=timeout, 3=checksum)\r\n");
+    return 0u;
+}
+
+/* ======================= 6. Bus trace (diagnostic) ======================= */
+/* Print every edge width on PE6. Use command 7 when DHT11 keeps failing:
+ *   pulses=0            -> nothing answered, check power / ground / pin
+ *   pulses=3 then 2     -> answered but frame broken (timing / wiring)
+ *   pulses=83           -> full frame, look at the decoded bytes          */
+static void trace_dump(void)
+{
+    static uint16_t pw[96];
+    uint16_t    n  = 0u;
+    uint16_t    i;
+    uint8_t     rc;
+    DHT11_Data  d;
+
+    rc = DHT11_ReadTrace(&d, pw, 96u, &n);
+
+    usart1_send_string("[TRACE] pulses(us)=");
+    usart1_send_u32(n);
+    usart1_send_string("\r\n");
+
+    for (i = 0u; i < n; i++)
+    {
+        usart1_send_u32(pw[i]);
+        usart1_send_string(((i % 12u) == 11u) ? "\r\n" : " ");
+    }
+    if (n > 0u)
+    {
+        usart1_send_string("\r\n");
+    }
+
+    usart1_send_string("[TRACE] result=");
+    usart1_send_u32(rc);
+    if (rc == DHT11_OK)
+    {
+        usart1_send_string("  T=");
+        usart1_send_u32(d.temp_int);
+        usart1_send_string("C H=");
+        usart1_send_u32(d.humi_int);
+        usart1_send_string("%RH");
+    }
+    else if (n == 0u)
+    {
+        usart1_send_string("  -> line stayed HIGH, sensor gave no response");
+    }
+    usart1_send_string("\r\n");
+}
+
 /* ======================= 五、上位机命令解析 ======================= */
 static void report_status(void)
 {
@@ -477,6 +574,17 @@ static void app_cmd(uint8_t c)
         beep_stop();
         usart1_send_string("[OK] 4 -> BEEP OFF\r\n");
     }
+    else if (c == '5')
+    {
+        dht11_report();             /* manual read and print now */
+        return;
+    }
+
+    else if (c == '7')
+    {
+        trace_dump();               /* dump the bus, for debugging */
+        return;
+    }
     else if (c == '0')
     {
         led_stop();
@@ -485,7 +593,7 @@ static void app_cmd(uint8_t c)
     }
     else
     {
-        usart1_send_string("[ERR] unknown cmd, valid: 0 1 2 3 4\r\n");
+        usart1_send_string("[ERR] unknown cmd, valid: 0 1 2 3 4 5\r\n");
         return;
     }
 
@@ -512,6 +620,7 @@ int main(void)
 {
     NVIC_PriorityGroupConfig(NVIC_PriorityGroup_2);
 
+    DHT11_Init();           /* PE6 输入 + DWT 微秒延时 */
     beep_init();            /* 蜂鸣器 IO，先置为不响 */
     led_pwm_init();         /* 七色灯 PWM，先置为全灭 */
     systick_init();         /* 1ms 精准时基：之后的延时、节拍都靠它 */
@@ -524,16 +633,38 @@ int main(void)
 
     delay_ms(20u);          /* 等 USB 转串口稳定，避免首帧丢失 */
 
-    usart1_send_string("\r\n=== STM32F103 serial control (SysTick 1ms) ===\r\n");
-    usart1_send_string("1:LED ON   2:LED OFF   3:BEEP ON   4:BEEP OFF   0:ALL OFF\r\n");
+    usart1_send_string("\r\n=== STM32F103 | BUILD 1216-1205 heartbeat ===\r\n");
+    usart1_send_string("1:LED ON  2:LED OFF  3:BEEP ON  4:BEEP OFF  0:ALL OFF  5:DHT11 now  7:bus trace\r\n");
+    usart1_send_string("DHT11 auto report every 2s.\r\n");
     report_status();
 
     /* 主循环只做三件事：收命令、走灯、走蜂鸣器节奏
      * 所有定时都由 SysTick 的 g_ms 决定，没有一处 delay 死等 */
+    g_alive_due = millis() + ALIVE_PERIOD_MS;
+
+    g_dht_due = millis() + 300u;    /* first report 0.3s after boot */
+
     while (1)
     {
-        app_poll();
-        led_task(millis());
-        beep_task(millis());
+        uint32_t now = millis();
+
+        app_poll();                 /* handle host commands */
+
+        /* Heartbeat: proves the MCU is alive even when DHT11 is dead or PE6 floats */
+        if ((int32_t)(now - g_alive_due) >= 0)
+        {
+            g_alive_due = now + ALIVE_PERIOD_MS;
+            usart1_send_string("[ALIVE] t=");
+            usart1_send_u32(now);
+            usart1_send_string("ms\r\n");
+        }
+
+        /* Auto read DHT11 every 2s and show T/H on the serial port.
+         * LED and buzzer run from SysTick, so the few ms spent here is harmless. */
+        if ((int32_t)(now - g_dht_due) >= 0)
+        {
+            g_dht_due = now + DHT11_PERIOD_MS;
+            dht11_report();
+        }
     }
 }
